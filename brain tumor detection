@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+"""
+Brain Tumor Detection (DTCWT + PCA + CT + 3-Way Comparison)
+- Shows MRI, Synthetic CT, Fused and Tumor Highlighted (two red shades)
+- Displays diagnosis at top center
+- "Show 3-Way Comparison Graph" button is enabled after analysis and opens a popup
+"""
+
+import time
+import logging
+import numpy as np
+import cv2
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
+import matplotlib
+matplotlib.use('TkAgg')
+import matplotlib.pyplot as plt
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from matplotlib.figure import Figure
+import dtcwt
+from skimage.measure import label, regionprops, shannon_entropy
+from skimage.metrics import structural_similarity as ssim, mean_squared_error, peak_signal_noise_ratio
+from sklearn.decomposition import PCA
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+class DTCWTFusion:
+    """Performs Dual Tree Complex Wavelet Transform + PCA fusion."""
+    def __init__(self, levels=3):
+        self.transform = dtcwt.Transform2d()
+        self.levels = levels
+
+    def fuse_images(self, img1, img2):
+        try:
+            if img1.shape != img2.shape:
+                img2 = cv2.resize(img2, (img1.shape[1], img1.shape[0]))
+            img1, img2 = img1.astype(np.float32), img2.astype(np.float32)
+
+            t1 = self.transform.forward(img1, nlevels=self.levels)
+            t2 = self.transform.forward(img2, nlevels=self.levels)
+
+            # PCA on lowpass subbands
+            lowpass_stack = np.stack([t1.lowpass, t2.lowpass], axis=-1)
+            lowpass_flat = lowpass_stack.reshape(-1, 2)
+            pca = PCA(n_components=1)
+            fused_lowpass = pca.fit_transform(lowpass_flat).reshape(t1.lowpass.shape)
+
+            # Highpass fusion: magnitude-based
+            fused_highpass = [np.where(np.abs(h1) > np.abs(h2), h1, h2)
+                              for h1, h2 in zip(t1.highpasses, t2.highpasses)]
+
+            fused = self.transform.inverse(dtcwt.Pyramid(fused_lowpass, fused_highpass))
+            fused = (fused - fused.min()) / (fused.max() - fused.min() + 1e-8)
+            return fused
+        except Exception as e:
+            logger.error(f"DTCWT + PCA fusion failed: {e}")
+            # fallback average
+            return (img1 + img2) / 2.0
+
+class TumorSegmentation:
+    """Performs tumor segmentation using Otsu thresholding and region filtering."""
+    def segment_tumor(self, image):
+        try:
+            img_uint8 = (image * 255).astype(np.uint8)
+            _, binary = cv2.threshold(img_uint8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            mask = binary > 0
+
+            # Morphological cleanup
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+            mask = cv2.morphologyEx(mask.astype(np.uint8), cv2.MORPH_CLOSE, kernel)
+            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+
+            # Remove small blobs
+            labeled = label(mask)
+            cleaned_mask = np.zeros_like(mask)
+            for region in regionprops(labeled):
+                if region.area > 1500:  # keep reasonably sized regions
+                    cleaned_mask[tuple(zip(*region.coords))] = 1
+
+            tumor_area = np.sum(cleaned_mask)
+            tumor_percentage = (tumor_area / mask.size) * 100
+            mean_intensity = np.mean(image[cleaned_mask > 0]) if tumor_area > 0 else 0.0
+
+            return cleaned_mask.astype(np.uint8), tumor_percentage, mean_intensity
+        except Exception as e:
+            logger.error(f"Segmentation failed: {e}")
+            return np.zeros_like(image, dtype=np.uint8), 0.0, 0.0
+
+class DTCWTBrainTumorGUI:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Brain Tumor Detection (DTCWT + PCA + CT + Graphs)")
+        self.root.geometry("1600x950")
+
+        self.fusion = DTCWTFusion()
+        self.segmenter = TumorSegmentation()
+
+        self.mri = None
+        self.ct = None
+        self.fused = None
+        self.mask = None
+        self.metrics_data = None
+
+        self.build_gui()
+
+    def build_gui(self):
+        # Top diagnosis label (center)
+        self.diagnosis_var = tk.StringVar(value="Ready")
+        self.title_label = tk.Label(self.root, textvariable=self.diagnosis_var,
+                                    font=("Arial", 14, "bold"), fg="black")
+        self.title_label.pack(side=tk.TOP, pady=8)
+
+        main_frame = ttk.Frame(self.root)
+        main_frame.pack(fill=tk.BOTH, expand=True)
+
+        control = ttk.Frame(main_frame)
+        control.pack(side=tk.LEFT, fill=tk.Y, padx=10, pady=10)
+
+        ttk.Button(control, text="Load MRI Image", command=self.load_mri).pack(fill=tk.X, pady=5)
+        ttk.Button(control, text="Run Analysis", command=self.run_analysis).pack(fill=tk.X, pady=5)
+
+        ttk.Label(control, text="Tumor Area Threshold (%)").pack(pady=5)
+        self.threshold_var = tk.DoubleVar(value=2.0)
+        ttk.Scale(control, from_=1.0, to=10.0, variable=self.threshold_var, orient="horizontal").pack(fill=tk.X, pady=5)
+
+        # comparison button (store ref so we can enable it later)
+        self.compare_button = ttk.Button(control, text="Show 3-Way Comparison Graph (MRI vs CT vs Fused)",
+                                         command=self.show_comparison_graph, state="disabled")
+        self.compare_button.pack(fill=tk.X, pady=8)
+
+        self.status_var = tk.StringVar(value="Status: Ready")
+        ttk.Label(control, textvariable=self.status_var, font=("Arial", 10, "bold")).pack(pady=10)
+        self.progress = ttk.Progressbar(control, length=200, mode="determinate")
+        self.progress.pack(pady=5)
+
+        self.metrics_var = tk.StringVar(value="Performance Metrics: Not available.")
+        ttk.Label(control, textvariable=self.metrics_var, font=("Arial", 9, "italic"), wraplength=300, justify="left").pack(pady=10)
+
+        # Top figure for images (4 subplots)
+        self.fig_top = Figure(figsize=(12, 5))
+        self.canvas_top = FigureCanvasTkAgg(self.fig_top, master=main_frame)
+        self.canvas_top.get_tk_widget().pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+
+    def load_mri(self):
+        file_path = filedialog.askopenfilename(title="Select MRI Image",
+                                               filetypes=[("Image files", "*.jpg *.png *.jpeg *.bmp")])
+        if not file_path:
+            return
+        img = cv2.imread(file_path, cv2.IMREAD_GRAYSCALE)
+        if img is None:
+            messagebox.showerror("Error", "Couldn't read image.")
+            return
+        img = cv2.resize(img, (256, 256)).astype(np.float32) / 255.0
+        self.mri = img
+        # generate synthetic CT using histogram equalization of the original
+        self.ct = cv2.equalizeHist((self.mri * 255).astype(np.uint8)).astype(np.uint8) / 255.0
+        self.status_var.set("MRI loaded; synthetic CT generated.")
+        self.diagnosis_var.set("Ready")
+        self.show_preview_initial()
+
+    def show_preview_initial(self):
+        self.fig_top.clear()
+        ax1 = self.fig_top.add_subplot(141)
+        ax2 = self.fig_top.add_subplot(142)
+        ax3 = self.fig_top.add_subplot(143)
+        ax4 = self.fig_top.add_subplot(144)
+
+        ax1.imshow(self.mri, cmap='gray'); ax1.set_title("MRI"); ax1.axis("off")
+        ax2.imshow(self.ct, cmap='gray'); ax2.set_title("Synthetic CT"); ax2.axis("off")
+        ax3.set_title("Fused (not run yet)"); ax3.axis("off")
+        ax4.set_title("Tumor Region Highlighted"); ax4.axis("off")
+
+        self.fig_top.tight_layout()
+        self.canvas_top.draw()
+
+    def run_analysis(self):
+        if self.mri is None:
+            messagebox.showwarning("Missing Input", "Please load an MRI image first.")
+            return
+
+        start_time = time.time()
+        self.status_var.set("Performing DTCWT + PCA Fusion...")
+        self.progress['value'] = 20
+        self.root.update()
+
+        self.fused = self.fusion.fuse_images(self.mri, self.ct)  # normalized 0..1
+        self.progress['value'] = 50
+        self.status_var.set("Segmenting tumor region...")
+        self.root.update()
+
+        self.mask, tumor_pct, mean_intensity = self.segmenter.segment_tumor(self.fused)
+        elapsed = time.time() - start_time
+
+        # Compute metrics (for display and comparison)
+        ssim_mri_fused = ssim(self.mri, self.fused, data_range=1.0)
+        mse_val = mean_squared_error(self.mri, self.fused)
+        psnr_val = peak_signal_noise_ratio(self.mri, self.fused, data_range=1.0)
+        entropy_val = shannon_entropy(self.fused)
+
+        # store metrics_data for later 3-way comparison
+        # For MRI: compare MRI vs Fused (SSIM, PSNR); entropy for MRI
+        ssim_mri = ssim(self.mri, self.fused, data_range=1.0)
+        psnr_mri = peak_signal_noise_ratio(self.mri, self.fused, data_range=1.0)
+        ent_mri = shannon_entropy(self.mri)
+
+        ssim_ct = ssim(self.ct, self.fused, data_range=1.0)
+        psnr_ct = peak_signal_noise_ratio(self.ct, self.fused, data_range=1.0)
+        ent_ct = shannon_entropy(self.ct)
+
+        # fused metrics: SSIM vs itself = 1.0; PSNR (use mri vs fused as reference) ; entropy fused
+        ssim_fused = 1.0
+        psnr_fused = peak_signal_noise_ratio(self.fused, self.mri, data_range=1.0)
+        ent_fused = entropy_val
+
+        self.metrics_data = {
+            "MRI": [ssim_mri, psnr_mri, ent_mri],
+            "CT": [ssim_ct, psnr_ct, ent_ct],
+            "Fused": [ssim_fused, psnr_fused, ent_fused]
+        }
+
+        # prepare metrics text shown on left panel
+        diag_str = (f"Tumor Area: {tumor_pct:.2f}%\n"
+                    f"Mean Intensity: {mean_intensity:.2f}\n"
+                    f"SSIM: {ssim_mri_fused:.3f}\n"
+                    f"MSE: {mse_val:.4f}\n"
+                    f"PSNR: {psnr_val:.2f} dB\n"
+                    f"Entropy: {entropy_val:.3f}\n"
+                    f"Time: {elapsed:.2f} sec")
+        self.metrics_var.set("Performance Metrics:\n" + "• " + diag_str.replace("\n", "\n• "))
+
+        # Diagnosis logic and top label color
+        threshold = self.threshold_var.get()
+        if tumor_pct >= threshold and mean_intensity >= 0.55:
+            diagnosis = f"🎯 Tumor Detected ({tumor_pct:.2f}%, Intensity={mean_intensity:.2f})"
+            color = "red"
+        else:
+            diagnosis = f"✔ No Tumor Detected ({tumor_pct:.2f}%, Intensity={mean_intensity:.2f})"
+            color = "green"
+
+        self.diagnosis_var.set(diagnosis)
+        self.title_label.config(fg=color)
+
+        # Show images including two-shade tumor overlay
+        self.show_results(diagnosis, color)
+
+        self.progress['value'] = 100
+        self.status_var.set("Analysis Complete")
+
+        # Enable the comparison button
+        self.compare_button.config(state="normal")
+
+    def show_results(self, diagnosis, color):
+        self.fig_top.clear()
+        ax1 = self.fig_top.add_subplot(141)
+        ax2 = self.fig_top.add_subplot(142)
+        ax3 = self.fig_top.add_subplot(143)
+        ax4 = self.fig_top.add_subplot(144)
+
+        ax1.imshow(self.mri, cmap='gray'); ax1.set_title("MRI"); ax1.axis("off")
+        ax2.imshow(self.ct, cmap='gray'); ax2.set_title("Synthetic CT"); ax2.axis("off")
+        ax3.imshow(self.fused, cmap='gray'); ax3.set_title("Fused (DTCWT + PCA)"); ax3.axis("off")
+
+        # prepare two-shade overlay: use segmentation mask (binary) and intensity thresholds for core
+        overlay = np.zeros((*self.mask.shape, 4), dtype=np.float32)
+        if self.mask is not None and self.mask.sum() > 0:
+            # Outer = mask area
+            outer_mask = self.mask == 1
+            # define core as fused intensity significantly above local mean inside mask
+            fused_inside = self.fused * outer_mask
+            if fused_inside.sum() > 0:
+                # set core threshold relative to mean inside mask
+                inside_vals = fused_inside[outer_mask]
+                core_threshold = np.mean(inside_vals) + 0.08  # tweakable
+                core_mask = (self.fused >= core_threshold) & outer_mask
+                light_mask = outer_mask & (~core_mask)
+            else:
+                core_mask = np.zeros_like(outer_mask)
+                light_mask = outer_mask
+
+            # light red (outer)
+            overlay[light_mask] = [0.8, 0.3, 0.3, 0.45]   # RGBA (light red)
+            # dark red (core)
+            overlay[core_mask] = [0.9, 0.1, 0.1, 0.6]     # RGBA (darker)
+        # show fused grayscale and overlay
+        ax4.imshow(self.fused, cmap='gray')
+        ax4.imshow(overlay)
+        ax4.set_title("Tumor Region Highlighted")
+        ax4.axis("off")
+
+        self.fig_top.suptitle(diagnosis, color=color, fontsize=12)
+        self.fig_top.tight_layout()
+        self.canvas_top.draw()
+
+    def show_comparison_graph(self):
+        """Popup: 3-way comparison (MRI vs CT vs Fused) for SSIM, PSNR, Entropy."""
+        if self.metrics_data is None:
+            messagebox.showinfo("No Data", "Please run analysis first.")
+            return
+
+        metrics = ["SSIM", "PSNR", "Entropy"]
+        mri_vals = self.metrics_data["MRI"]
+        ct_vals = self.metrics_data["CT"]
+        fused_vals = self.metrics_data["Fused"]
+
+        # create popup window
+        popup = tk.Toplevel(self.root)
+        popup.title("MRI vs CT vs Fused - Performance Comparison")
+        popup.geometry("900x550")
+
+        fig = plt.Figure(figsize=(8.5, 5))
+        ax = fig.add_subplot(111)
+
+        x = np.arange(len(metrics))
+        width = 0.22
+
+        rects1 = ax.bar(x - width, mri_vals, width, label="MRI", color="lightgray", edgecolor="black")
+        rects2 = ax.bar(x, ct_vals, width, label="CT", color="lightcoral", edgecolor="black")
+        rects3 = ax.bar(x + width, fused_vals, width, label="Fused", color="skyblue", edgecolor="black")
+
+        ax.set_xticks(x)
+        ax.set_xticklabels(metrics)
+        ax.set_ylabel("Metric Value")
+        ax.set_title("Performance Comparison: MRI vs CT vs Fused (DTCWT + PCA)", fontsize=12, fontweight="bold")
+        ax.legend()
+        ax.grid(axis='y', linestyle='--', alpha=0.6)
+
+        # label bars
+        for rects in (rects1, rects2, rects3):
+            ax.bar_label(rects, fmt="%.3f", padding=3, fontsize=9, rotation=0)
+
+        fig.subplots_adjust(bottom=0.18, top=0.92, left=0.08, right=0.98)
+
+        canvas = FigureCanvasTkAgg(fig, master=popup)
+        canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+        canvas.draw()
+
+def main():
+    root = tk.Tk()
+    app = DTCWTBrainTumorGUI(root)
+    root.mainloop()
+
+if __name__ == "__main__":
+    main()
